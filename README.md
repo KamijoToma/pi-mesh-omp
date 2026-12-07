@@ -443,6 +443,11 @@ MESH_ID=work MESH_TAILSCALE_MODE=service MESH_BROKER_TOKEN=… MESH_ALIAS=claude
 `scripts/ccc-mesh` writes every `MESH_*` variable into a generated MCP config
 (Claude Code does not forward arbitrary env to MCP servers) and runs
 `ccc --mcp-config … --dangerously-load-development-channels server:mesh`.
+Claude Code may print `server:mesh · no MCP server configured with that name`
+at startup: that check only looks at configured scopes, not `--mcp-config`
+servers, and the channel works regardless. Registering the server in a scope
+(`ccc mcp add --scope local mesh -- node …/dist/src/mcp/bin.js`) silences it.
+
 Not implemented in this minimal adapter: busy/idle announcements, read
 receipts, file-reservation enforcement hooks, `mesh_wait_all`/loops, HUD.
 
