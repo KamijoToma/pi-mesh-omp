@@ -1,0 +1,9 @@
+{
+  "name": "pi-mesh",
+  "version": "0.7.2-omp.5",
+  "author": {
+    "name": "Clément Garrot",
+    "url": "https://github.com/KamijoToma/pi-mesh-omp"
+  },
+  "repository": "https://github.com/KamijoToma/pi-mesh-omp"
+}

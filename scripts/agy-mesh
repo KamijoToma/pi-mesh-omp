@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# scripts/agy-mesh — install the pi-mesh Antigravity plugin and/or launch `agy`.
+#
+#   scripts/agy-mesh install      # install/update ~/.gemini/config/plugins/pi-mesh
+#   scripts/agy-mesh uninstall    # remove ~/.gemini/config/plugins/pi-mesh
+#   scripts/agy-mesh [agy args…]  # auto-install if missing, then launch `agy`
+#
+# All MESH_* variables in the environment are written into the plugin's
+# mcp_config.json on `install`, so tailnet discovery works unchanged across
+# nodes:
+#   MESH_ID=work MESH_TAILSCALE_MODE=service MESH_BROKER_TOKEN=… scripts/agy-mesh install
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+bin="$repo/dist/src/mcp/bin.js"
+plugin_src="$repo/agy-plugin"
+config_root="${AGY_CONFIG_DIR:-$HOME/.gemini/config}"
+plugin_dst="$config_root/plugins/pi-mesh"
+state_dir_default="${MESH_STATE_DIR:-$HOME/.mesh-agy}"
+agy_bin="${AGY_BIN:-agy}"
+
+do_install() {
+  [ -f "$bin" ] || { echo "agy-mesh: $bin missing — run npm run build" >&2; exit 1; }
+  [ -d "$plugin_src" ] || { echo "agy-mesh: $plugin_src missing" >&2; exit 1; }
+  mkdir -p "$plugin_dst" "$state_dir_default"
+  cp -R "$plugin_src"/. "$plugin_dst"/
+  MESH_MCP_BIN="$bin" MESH_STATE_DEFAULT="$state_dir_default" node -e '
+    const fs = require("node:fs");
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k, v]) => k.startsWith("MESH_") && k !== "MESH_MCP_BIN" && k !== "MESH_STATE_DEFAULT" && v !== ""
+      )
+    );
+    if (!env.MESH_MCP_CHANNEL) env.MESH_MCP_CHANNEL = "0";
+    if (!env.MESH_ALIAS_PREFIX) env.MESH_ALIAS_PREFIX = "agy";
+    if (!env.MESH_STATE_DIR) env.MESH_STATE_DIR = process.env.MESH_STATE_DEFAULT;
+    const cfg = {
+      mcpServers: {
+        mesh: {
+          command: process.execPath,
+          args: [process.env.MESH_MCP_BIN],
+          env,
+        },
+      },
+    };
+    fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2) + "\n");
+    const summary = Object.entries(env)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${k === "MESH_BROKER_TOKEN" ? "***" : v}`)
+      .join(" ");
+    console.log(`agy-mesh: installed plugin to ${process.argv[2]}`);
+    console.log(`agy-mesh: env: ${summary}`);
+  ' "$plugin_dst/mcp_config.json" "$plugin_dst"
+  if command -v "$agy_bin" >/dev/null 2>&1; then
+    "$agy_bin" plugin validate --strict "$plugin_dst"
+  fi
+}
+
+do_uninstall() {
+  if [ -d "$plugin_dst" ]; then
+    rm -rf "$plugin_dst"
+    echo "agy-mesh: removed $plugin_dst"
+  else
+    echo "agy-mesh: not installed ($plugin_dst)"
+  fi
+}
+
+case "${1:-}" in
+  install)
+    do_install
+    ;;
+  uninstall)
+    do_uninstall
+    ;;
+  *)
+    [ -f "$bin" ] || { echo "agy-mesh: $bin missing — run npm run build" >&2; exit 1; }
+    if [ ! -f "$plugin_dst/plugin.json" ]; then
+      do_install
+    fi
+    export MESH_MCP_CHANNEL="${MESH_MCP_CHANNEL:-0}"
+    export MESH_ALIAS_PREFIX="${MESH_ALIAS_PREFIX:-agy}"
+    export MESH_STATE_DIR="$state_dir_default"
+    exec "$agy_bin" "$@"
+    ;;
+esac

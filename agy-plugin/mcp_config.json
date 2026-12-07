@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mesh": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:KamijoToma/pi-mesh-omp", "pimesh-mcp"],
+      "env": {
+        "MESH_MCP_CHANNEL": "0",
+        "MESH_ALIAS_PREFIX": "agy"
+      }
+    }
+  }
+}

@@ -460,6 +460,52 @@ servers, and the channel works regardless. Registering the server in a scope
 Not implemented in this minimal adapter: busy/idle announcements, read
 receipts, file-reservation enforcement hooks, `mesh_wait_all`/loops, HUD.
 
+## Antigravity (`agy`)
+
+Antigravity (`agy` CLI / IDE / App) joins the exact same local or Tailnet mesh
+through the native `agy-plugin/` bundle (`plugin.json`, `mcp_config.json`,
+`rules/AGENTS.md`, `skills/mesh-coordination/SKILL.md`), backed by `pimesh-mcp`.
+
+- **Opt-in, like omp and Claude Code**: sessions start offline and connect on
+  the first `mesh_join { room }`; leaving the final room disconnects. Default
+  alias prefix is `agy-<rand>` (via `MESH_ALIAS_PREFIX=agy`, overridable with
+  `MESH_ALIAS` or `mesh_alias`).
+- **Tools (primitives)**: `mesh_join`, `mesh_leave`, `mesh_status`,
+  `mesh_alias` (works offline or online), `mesh_send`, `mesh_reply`,
+  `mesh_inbox`.
+- **Tailnet cross-node auto-discovery**: because `pimesh-mcp` resolves the
+  broker through `<stateDir>/config.json` (default `~/.mesh-agy/config.json`)
+  and `MESH_*` environment variables, Tailnet Services (`MESH_ID`,
+  `MESH_TAILSCALE_MODE=service`, `MESH_BROKER_TOKEN`), Tailnet Nodes
+  (`MESH_TAILSCALE_MODE=node`), or explicit `MESH_BROKER_URL` work identically
+  across machines.
+- **Reactive wakeup (`--wait-inbox`)**: when `MESH_MCP_CHANNEL=0` (set by
+  `agy-plugin`), `mesh_join` and `mesh_status` return a `listen:` command
+  (`node …/dist/src/mcp/bin.js --wait-inbox <socket>`). The bundled AGY rules
+  launch that command as a background `run_command` task (`WaitMsBeforeAsync:
+  500`), so Antigravity wakes automatically as soon as an inbound message
+  arrives without sleeping or polling (`mesh_inbox { waitMs }` remains
+  available as a synchronous fallback).
+
+Install and launch:
+
+```bash
+# 1. Build, then install the plugin to ~/.gemini/config/plugins/pi-mesh
+npm run build
+scripts/agy-mesh install
+
+# Or install with Tailnet Service auto-discovery baked into mcp_config.json:
+MESH_ID=work MESH_TAILSCALE_MODE=service MESH_BROKER_TOKEN=… scripts/agy-mesh install
+
+# 2. Launch agy (auto-installs on first run if not yet installed)
+scripts/agy-mesh
+```
+
+You can also register the plugin directly via `agy plugin install ./agy-plugin`
+or register the stdio server via `agy mcp add` (`-e MESH_MCP_CHANNEL=0 -e
+MESH_ALIAS_PREFIX=agy`), and validate the bundle with
+`agy plugin validate --strict agy-plugin`.
+
 ## CLI (`pimesh`)
 
 Installed as the `pimesh` bin with the package (`npm i -g pi-mesh-extension`),

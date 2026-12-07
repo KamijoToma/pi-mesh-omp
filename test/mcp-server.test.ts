@@ -23,7 +23,27 @@ interface Rpc {
 function startMcp(env: NodeJS.ProcessEnv): Rpc {
   const bin = fileURLToPath(new URL("../src/mcp/bin.js", import.meta.url));
   const base = { ...process.env };
-  for (const k of ["MESH_BROKER_URL", "MESH_BROKER_TOKEN", "MESH_LISTEN", "MESH_ID", "MESH_ALIAS", "MESH_ROOMS", "MESH_POLICY"]) delete base[k];
+  for (const k of [
+    "MESH_BROKER_URL",
+    "MESH_BROKER_TOKEN",
+    "MESH_LISTEN",
+    "MESH_ID",
+    "MESH_ALIAS",
+    "MESH_ALIAS_PREFIX",
+    "MESH_ROOMS",
+    "MESH_AUTOJOIN",
+    "MESH_POLICY",
+    "MESH_MCP_CHANNEL",
+    "MESH_MCP_INBOX_IPC",
+    "MESH_TAILSCALE_MODE",
+    "MESH_TAILSCALE_SERVICE",
+    "MESH_TAILSCALE_HOST",
+    "MESH_TAILSCALE_TAG",
+    "MESH_TAILSCALE_PORT",
+    "MESH_TAILSCALE_EXEC_PATH",
+  ]) {
+    delete base[k];
+  }
   const child = spawn(process.execPath, [bin], { env: { ...base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map<number, (m: Record<string, unknown>) => void>();
   const notifications: Rpc["notifications"] = [];
@@ -212,6 +232,212 @@ test("mcp: offline by default — blocked until mesh_join, prompts exist, leave 
   } finally {
     mcp.stop();
     await peer.close();
+    await broker.close();
+  }
+});
+
+function extractListenSocket(joinOrStatusText: string): string {
+  const line = joinOrStatusText.split("\n").find((l) => l.startsWith("listen: "));
+  assert.ok(line !== undefined, `expected listen: line in:\n${joinOrStatusText}`);
+  const marker = "--wait-inbox ";
+  const idx = line.indexOf(marker);
+  assert.notEqual(idx, -1, `expected --wait-inbox in: ${line}`);
+  const raw = line.slice(idx + marker.length).trim();
+  return raw.startsWith("'") && raw.endsWith("'") ? raw.slice(1, -1).replace(/'\\''/g, "'") : raw;
+}
+
+function runWaitInbox(sockPath: string, waitMs = 10_000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const bin = fileURLToPath(new URL("../src/mcp/bin.js", import.meta.url));
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [bin, "--wait-inbox", sockPath, String(waitMs)], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.setEncoding("utf8");
+    child.stderr!.setEncoding("utf8");
+    child.stdout!.on("data", (d: string) => {
+      stdout += d;
+    });
+    child.stderr!.on("data", (d: string) => {
+      stderr += d;
+    });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test("mcp: MESH_ALIAS_PREFIX=agy + mesh_alias offline/online rename and leave/rejoin preservation", async () => {
+  const dirs = makeTempDirs("mcp5-");
+  const broker = await startTestBroker(dirs.runtimeDir);
+  const peer = new MeshClient({ alias: "omp-peer5", rooms: ["relay"], runtimeDir: dirs.runtimeDir });
+  await peer.connect();
+  const mcp = startMcp({
+    MESH_RUNTIME_DIR: dirs.runtimeDir,
+    MESH_STATE_DIR: dirs.stateDir,
+    MESH_MCP_CHANNEL: "0",
+    MESH_ALIAS_PREFIX: "agy",
+  });
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    mcp.call("tools/call", { name, arguments: args });
+  try {
+    const init = await mcp.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    assert.match(String(init.instructions), /--wait-inbox/);
+
+    // default alias starts with agy-
+    const initial = toolText(await call("mesh_alias"));
+    assert.match(initial, /^you are @agy-[0-9a-f]{6}$/);
+
+    // offline rename works and persists into first join
+    assert.match(toolText(await call("mesh_alias", { alias: "agy-offline" })), /alias set to @agy-offline/);
+    assert.match(toolText(await call("mesh_join", { room: "relay" })), /joined relay as @agy-offline/);
+    await waitFor(() => peer.knowsPeer("agy-offline"), 8000);
+
+    // online rename updates broker peer view and survives leave -> rejoin
+    assert.match(toolText(await call("mesh_alias", { alias: "agy-reviewer" })), /renamed to @agy-reviewer/);
+    await waitFor(() => peer.knowsPeer("agy-reviewer"), 8000);
+    assert.match(toolText(await call("mesh_leave")), /disconnected/);
+    assert.match(toolText(await call("mesh_join", { room: "relay" })), /joined relay as @agy-reviewer/);
+    await waitFor(() => peer.knowsPeer("agy-reviewer"), 8000);
+  } finally {
+    mcp.stop();
+    await peer.close();
+    await broker.close();
+  }
+});
+
+test("mcp: agy --wait-inbox wakes on message, notifies on disconnect, and unlinks socket", async () => {
+  const dirs = makeTempDirs("mcp6-");
+  const broker = await startTestBroker(dirs.runtimeDir);
+  const peer = new MeshClient({ alias: "omp-peer6", rooms: ["relay"], runtimeDir: dirs.runtimeDir });
+  await peer.connect();
+  const mcp = startMcp({
+    MESH_RUNTIME_DIR: dirs.runtimeDir,
+    MESH_STATE_DIR: dirs.stateDir,
+    MESH_ALIAS: "agy-listener",
+    MESH_MCP_CHANNEL: "0",
+  });
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    mcp.call("tools/call", { name, arguments: args });
+  try {
+    await mcp.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    const joined = toolText(await call("mesh_join", { room: "relay" }));
+    const sockPath = extractListenSocket(joined);
+    if (process.platform !== "win32") assert.equal(fs.existsSync(sockPath), true);
+    await waitFor(() => peer.knowsPeer("agy-listener"), 8000);
+
+    // Start background --wait-inbox, then send a message from peer
+    const waitMsg = runWaitInbox(sockPath, 10_000);
+    await new Promise((r) => setTimeout(r, 150));
+    const sent = await peer.send({ to: "agy-listener", message: "hello agy reactive", room: "relay" });
+    assert.equal(sent.status, "delivered");
+    const gotMsg = await waitMsg;
+    assert.equal(gotMsg.code, 0);
+    assert.match(gotMsg.stdout, /hello agy reactive/);
+
+    // Second waiter wakes cleanly when leaving the last room, and socket is unlinked
+    const waitLeave = runWaitInbox(sockPath, 10_000);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.match(toolText(await call("mesh_leave")), /disconnected/);
+    const gotLeave = await waitLeave;
+    assert.equal(gotLeave.code, 0);
+    assert.match(gotLeave.stdout, /mesh disconnected/);
+    if (process.platform !== "win32") assert.equal(fs.existsSync(sockPath), false);
+  } finally {
+    mcp.stop();
+    await peer.close();
+    await broker.close();
+  }
+});
+
+test("mcp: tailnet cross-node AGY pair — both discover broker via tailscale CLI, join relay, message & reply", async () => {
+  const dirs = makeTempDirs("mcp7-");
+  const broker = await createBroker({
+    config: { ...DEFAULT_CONFIG, meshId: "work", brokerId: "broker-work", brokerToken: "secret" },
+    policy: DEFAULT_POLICY,
+    tcpListen: { host: "127.0.0.1", port: 0, tls: false },
+  });
+  const addr = broker.server.address();
+  assert.ok(addr !== null && typeof addr !== "string");
+
+  const status = {
+    BackendState: "Running",
+    Self: { ID: "s", HostName: "node-a", DNSName: "node-a.example.ts.net.", TailscaleIPs: ["100.64.0.1"], Tags: [], Online: true },
+    Peer: {},
+    CurrentTailnet: { MagicDNSEnabled: true, MagicDNSSuffix: "example.ts.net" },
+  };
+  const services = [
+    { Name: "svc:pi-mesh-work", DisplayName: "Mesh", Hostname: "pi-mesh-work.example.ts.net", Addrs: ["127.0.0.1"], Ports: [`tcp:${addr.port}`] },
+  ];
+  fs.writeFileSync(path.join(dirs.root, "status.json"), JSON.stringify(status));
+  fs.writeFileSync(path.join(dirs.root, "services.json"), JSON.stringify(services));
+  const fake = path.join(dirs.root, "tailscale");
+  fs.writeFileSync(
+    fake,
+    `#!/bin/sh\ncase "$*" in\n  "status --json") cat "${dirs.root}/status.json";;\n  "service list --json") cat "${dirs.root}/services.json";;\n  *) exit 2;;\nesac\n`,
+    { mode: 0o755 },
+  );
+
+  const stateA = path.join(dirs.root, "state-a");
+  const stateB = path.join(dirs.root, "state-b");
+  const runtimeA = path.join(dirs.root, "rt-a");
+  const runtimeB = path.join(dirs.root, "rt-b");
+  fs.mkdirSync(stateA, { recursive: true });
+  fs.mkdirSync(stateB, { recursive: true });
+  fs.mkdirSync(runtimeA, { recursive: true });
+  fs.mkdirSync(runtimeB, { recursive: true });
+
+  const commonTailnetEnv: NodeJS.ProcessEnv = {
+    MESH_MCP_CHANNEL: "0",
+    MESH_ALIAS_PREFIX: "agy",
+    MESH_ID: "work",
+    MESH_BROKER_TOKEN: "secret",
+    MESH_TAILSCALE_MODE: "service",
+    MESH_TAILSCALE_PORT: String(addr.port),
+    MESH_TAILSCALE_EXEC_PATH: fake,
+  };
+  const agyA = startMcp({ ...commonTailnetEnv, MESH_RUNTIME_DIR: runtimeA, MESH_STATE_DIR: stateA, MESH_ALIAS: "agy-node-a" });
+  const agyB = startMcp({ ...commonTailnetEnv, MESH_RUNTIME_DIR: runtimeB, MESH_STATE_DIR: stateB, MESH_ALIAS: "agy-node-b" });
+  const callA = (name: string, args: Record<string, unknown> = {}) => agyA.call("tools/call", { name, arguments: args });
+  const callB = (name: string, args: Record<string, unknown> = {}) => agyB.call("tools/call", { name, arguments: args });
+  try {
+    await agyA.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agy-a", version: "0" } });
+    await agyB.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agy-b", version: "0" } });
+
+    const joinA = toolText(await callA("mesh_join", { room: "relay" }));
+    const joinB = toolText(await callB("mesh_join", { room: "relay" }));
+    assert.match(joinA, /joined relay as @agy-node-a/);
+    assert.match(joinB, /joined relay as @agy-node-b/);
+
+    const sockB = extractListenSocket(joinB);
+    const sockA = extractListenSocket(joinA);
+
+    await waitFor(async () => /agy-node-b/.test(toolText(await callA("mesh_status"))), 10_000);
+
+    // node-a -> node-b via tailnet broker, received via --wait-inbox
+    const waitB = runWaitInbox(sockB, 10_000);
+    await new Promise((r) => setTimeout(r, 150));
+    const sendRes = toolText(await callA("mesh_send", { to: "agy-node-b", message: "cross-node ping", room: "relay" }));
+    assert.match(sendRes, /delivered/);
+    const msgB = await waitB;
+    assert.equal(msgB.code, 0);
+    assert.match(msgB.stdout, /cross-node ping/);
+
+    const idMatch = /msgId=([^\s]+)/.exec(msgB.stdout);
+    assert.ok(idMatch !== null && idMatch[1] !== undefined, `expected msgId in:\n${msgB.stdout}`);
+
+    // node-b -> node-a reply, received via --wait-inbox
+    const waitA = runWaitInbox(sockA, 10_000);
+    await new Promise((r) => setTimeout(r, 150));
+    const replyRes = toolText(await callB("mesh_reply", { msgId: idMatch[1], message: "cross-node pong" }));
+    assert.match(replyRes, /delivered/);
+    const msgA = await waitA;
+    assert.equal(msgA.code, 0);
+    assert.match(msgA.stdout, /cross-node pong/);
+
+    // neither node spawned a local broker
+    assert.equal(fs.existsSync(path.join(runtimeA, "broker.sock")), false);
+    assert.equal(fs.existsSync(path.join(runtimeB, "broker.sock")), false);
+  } finally {
+    agyA.stop();
+    agyB.stop();
     await broker.close();
   }
 });

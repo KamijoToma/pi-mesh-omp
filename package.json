@@ -56,7 +56,9 @@
     "dist",
     "!dist/test",
     "skills",
+    "agy-plugin",
     "scripts/ccc-mesh",
+    "scripts/agy-mesh",
     "index.ts",
     "README.md",
     "LICENSE"
