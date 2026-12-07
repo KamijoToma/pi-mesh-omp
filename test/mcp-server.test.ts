@@ -64,7 +64,7 @@ test("mcp: auto-joins, pushes inbound as claude/channel, replies reach the peer"
   const peerGot: MeshFrame[] = [];
   peer.on("inbound", (f: MeshFrame) => peerGot.push(f));
   await peer.connect();
-  const mcp = startMcp({ MESH_RUNTIME_DIR: dirs.runtimeDir, MESH_STATE_DIR: dirs.stateDir, MESH_ALIAS: "claude-test" });
+  const mcp = startMcp({ MESH_RUNTIME_DIR: dirs.runtimeDir, MESH_STATE_DIR: dirs.stateDir, MESH_ALIAS: "claude-test", MESH_AUTOJOIN: "1" });
   try {
     const init = await mcp.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
     assert.deepEqual((init.capabilities as { experimental: object }).experimental, { "claude/channel": {} });
@@ -110,7 +110,7 @@ test("mcp: MESH_MCP_CHANNEL=0 advertises no channel and pushes nothing; mesh_inb
   const broker = await startTestBroker(dirs.runtimeDir);
   const peer = new MeshClient({ alias: "omp-peer2", runtimeDir: dirs.runtimeDir });
   await peer.connect();
-  const mcp = startMcp({ MESH_RUNTIME_DIR: dirs.runtimeDir, MESH_STATE_DIR: dirs.stateDir, MESH_ALIAS: "claude-test2", MESH_MCP_CHANNEL: "0" });
+  const mcp = startMcp({ MESH_RUNTIME_DIR: dirs.runtimeDir, MESH_STATE_DIR: dirs.stateDir, MESH_ALIAS: "claude-test2", MESH_MCP_CHANNEL: "0", MESH_AUTOJOIN: "1" });
   try {
     const init = await mcp.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
     assert.equal((init.capabilities as { experimental?: object }).experimental, undefined);
@@ -152,6 +152,7 @@ test("mcp: tailnet auto-join — discovers the broker via the tailscale CLI and 
     MESH_RUNTIME_DIR: dirs.runtimeDir,
     MESH_STATE_DIR: dirs.stateDir,
     MESH_ALIAS: "claude-tailnet",
+    MESH_AUTOJOIN: "1",
     MESH_ID: "work",
     MESH_BROKER_TOKEN: "secret",
     MESH_TAILSCALE_MODE: "service",
@@ -166,6 +167,48 @@ test("mcp: tailnet auto-join — discovers the broker via the tailscale CLI and 
     await waitFor(() => mcp.notifications.some((n) => String(n.params.content).includes("over the tailnet")), 5000);
     // no local broker was spawned: the runtime dir stayed empty
     assert.equal(fs.existsSync(path.join(dirs.runtimeDir, "broker.sock")), false);
+  } finally {
+    mcp.stop();
+    await peer.close();
+    await broker.close();
+  }
+});
+
+test("mcp: offline by default — blocked until mesh_join, prompts exist, leave disconnects", async () => {
+  const dirs = makeTempDirs("mcp4-");
+  const broker = await startTestBroker(dirs.runtimeDir);
+  const peer = new MeshClient({ alias: "omp-peer4", rooms: ["relay"], runtimeDir: dirs.runtimeDir });
+  await peer.connect();
+  const mcp = startMcp({ MESH_RUNTIME_DIR: dirs.runtimeDir, MESH_STATE_DIR: dirs.stateDir, MESH_ALIAS: "claude-test4" });
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    mcp.call("tools/call", { name, arguments: args });
+  try {
+    const init = await mcp.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    assert.ok((init.capabilities as { prompts?: object }).prompts !== undefined);
+    const prompts = (await mcp.call("prompts/list") as { prompts: { name: string }[] }).prompts.map((p) => p.name);
+    assert.deepEqual(prompts, ["join", "leave", "status"]);
+    const got = await mcp.call("prompts/get", { name: "join", arguments: { room: "relay" } }) as { messages: { content: { text: string } }[] };
+    assert.match(got.messages[0]!.content.text, /mesh_join \{ room: "relay" \}/);
+
+    // not joined: nothing connects, tools are blocked
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(peer.knowsPeer("claude-test4"), false);
+    assert.match(toolText(await call("mesh_status")), /not joined/);
+    const blocked = await call("mesh_send", { to: "omp-peer4", message: "x" });
+    assert.equal(blocked.isError, true);
+    assert.match(toolText(blocked), /not_joined/);
+
+    // join connects on demand, into the requested room only
+    assert.match(toolText(await call("mesh_join", { room: "relay" })), /joined relay as @claude-test4/);
+    await waitFor(() => peer.knowsPeer("claude-test4"), 8000);
+    assert.match(toolText(await call("mesh_send", { to: "omp-peer4", message: "hi", room: "relay" })), /delivered/);
+    assert.match(toolText(await call("mesh_join", { room: "other" })), /rooms: relay, other/);
+
+    // leaving the last room disconnects; same alias on re-join
+    assert.match(toolText(await call("mesh_leave", { room: "other" })), /rooms: relay/);
+    assert.match(toolText(await call("mesh_leave")), /disconnected/);
+    assert.match(toolText(await call("mesh_status")), /not joined/);
+    assert.match(toolText(await call("mesh_join", { room: "relay" })), /as @claude-test4/);
   } finally {
     mcp.stop();
     await peer.close();

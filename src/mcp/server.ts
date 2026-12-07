@@ -2,12 +2,15 @@
 //
 // The broker, protocol and MeshClient are host-agnostic; this file is the
 // whole Claude Code "extension". Claude Code gets
-//   - tools   (mesh_send / mesh_reply / mesh_status / mesh_join / mesh_inbox)
+//   - tools   (mesh_send / mesh_reply / mesh_status / mesh_join / mesh_leave / mesh_inbox)
+//   - prompts (/mcp__mesh__join, …__leave, …__status — slash-command entry points)
 //   - push    (experimental `claude/channel`: inbound mesh frames become
 //              notifications/claude/channel, which wake an idle session)
-// The client auto-joins the configured rooms at startup and resolves its
-// broker through the normal config (.mesh/config.json + MESH_* env), so
-// tailnet discovery (MESH_ID + MESH_TAILSCALE_*) works exactly as for omp.
+// Like omp, participation is opt-in: the server loads offline and connects
+// only on the first mesh_join (or at startup when MESH_ROOMS / MESH_AUTOJOIN
+// asks for it). The broker is resolved through the normal config
+// (.mesh/config.json + MESH_* env), so tailnet discovery (MESH_ID +
+// MESH_TAILSCALE_*) works exactly as for omp.
 import { randomBytes } from "node:crypto";
 import { MeshClient, type SendResult } from "../client/client.js";
 import type { MeshFrame } from "../protocol/envelope.js";
@@ -22,7 +25,9 @@ const INBOX_CAP = 200;
 const MAX_INBOX_WAIT_MS = 300_000;
 
 const INSTRUCTIONS = [
-  "You are a member of a multi-agent mesh (other Claude Code / omp / pi agents on this machine or tailnet).",
+  "This server connects you to a multi-agent mesh (other Claude Code / omp / pi agents on this machine or tailnet).",
+  "Participation is opt-in: you are NOT in any room until the user asks. Never call mesh_join on your own initiative.",
+  "After mesh_join you are a member: mesh_status shows your alias and who is online; mesh_leave leaves.",
   'Inbound mesh messages arrive as <channel source="mesh" from="…" room="…" msg_id="…"> events.',
   "Answer one with mesh_reply { msgId } — never by just writing text, the sender cannot see your chat output.",
   "Start a conversation with mesh_send { to, message }. delivered ≠ read ≠ answered.",
@@ -31,7 +36,8 @@ const INSTRUCTIONS = [
 ].join("\n");
 
 export interface McpMeshOptions {
-  client: MeshClient;
+  /** Build a client for the initial room set (config is read at call time). */
+  createClient: (rooms: string[]) => MeshClient;
   /** Push inbound frames as claude/channel notifications. */
   push: boolean;
 }
@@ -102,8 +108,13 @@ const TOOLS = [
   },
   {
     name: "mesh_join",
-    description: "Join an additional room (additive).",
+    description: "Join a room (additive). The first join connects to the mesh. Only when the user asks.",
     inputSchema: { type: "object", properties: { room: { type: "string" } }, required: ["room"] },
+  },
+  {
+    name: "mesh_leave",
+    description: "Leave a room, or every room when `room` is omitted. Leaving the last room disconnects.",
+    inputSchema: { type: "object", properties: { room: { type: "string" } } },
   },
   {
     name: "mesh_inbox",
@@ -114,22 +125,70 @@ const TOOLS = [
   },
 ] as const;
 
+const NOT_JOINED = "blocked: not_joined — you are not in any mesh room. Ask the user to join one (mesh_join { room }).";
+
+const PROMPTS = [
+  { name: "join", description: "Join a mesh room (connects on first join)", arguments: [{ name: "room", description: "Room name", required: true }] },
+  { name: "leave", description: "Leave a mesh room (all rooms if omitted)", arguments: [{ name: "room", description: "Room name", required: false }] },
+  { name: "status", description: "Show your mesh alias, rooms and online peers", arguments: [] },
+] as const;
+
+function promptText(name: string, args: Record<string, unknown>): string | null {
+  const room = str(args, "room");
+  switch (name) {
+    case "join":
+      return room === undefined ? "Ask the user which mesh room to join." : `The user asked you to join the mesh room "${room}". Call mesh_join { room: "${room}" } and report the result in one line.`;
+    case "leave":
+      return room === undefined ? "The user asked you to leave all mesh rooms. Call mesh_leave {} and report the result." : `The user asked you to leave the mesh room "${room}". Call mesh_leave { room: "${room}" } and report the result.`;
+    case "status":
+      return "Call mesh_status and show the result.";
+    default:
+      return null;
+  }
+}
+
 export class MeshMcpServer {
   private readonly inbox: { frame: MeshFrame; text: string }[] = [];
   private readonly waiters = new Set<() => void>();
   private transport: StdioTransport | null = null;
+  private client: MeshClient | null = null;
 
-  constructor(private readonly opts: McpMeshOptions) {
-    const { client } = opts;
-    client.on("inbound", (frame: MeshFrame) => this.onInbound(frame));
+  constructor(private readonly opts: McpMeshOptions) {}
+
+  /** Create the client (offline → connecting). Throws on a refused connect unless `retry`. */
+  async start(rooms: string[], retry = false): Promise<MeshClient> {
+    if (this.client !== null) return this.client;
+    const client = this.opts.createClient(rooms);
+    client.on("inbound", (frame: MeshFrame) => this.onInbound(client, frame));
+    this.client = client;
+    const connecting = client.connect();
+    if (retry) {
+      // Startup autojoin: keep the client and let it retry with backoff.
+      connecting.catch(() => {});
+      return client;
+    }
+    try {
+      await connecting;
+    } catch (err) {
+      this.client = null;
+      await client.close();
+      throw err;
+    }
+    return client;
+  }
+
+  async stop(): Promise<void> {
+    const client = this.client;
+    this.client = null;
+    await client?.close();
   }
 
   attach(transport: StdioTransport): void {
     this.transport = transport;
   }
 
-  private onInbound(frame: MeshFrame): void {
-    const self = this.opts.client.alias;
+  private onInbound(client: MeshClient, frame: MeshFrame): void {
+    const self = client.alias;
     if (frame.from === self || frame.receipt === true) return;
     const body = formatInbound(frame, self);
     this.inbox.push({ frame, text: body });
@@ -151,6 +210,7 @@ export class MeshMcpServer {
           protocolVersion: requested,
           capabilities: {
             tools: {},
+            prompts: {},
             ...(this.opts.push ? { experimental: { "claude/channel": {} } } : {}),
           },
           serverInfo: { name: "mesh", version: MESH_VERSION },
@@ -161,6 +221,14 @@ export class MeshMcpServer {
         return {};
       case "tools/list":
         return { tools: TOOLS };
+      case "prompts/list":
+        return { prompts: PROMPTS };
+      case "prompts/get": {
+        const name = str(params, "name") ?? "";
+        const t = promptText(name, (params.arguments ?? {}) as Record<string, unknown>);
+        if (t === null) throw new RpcError(-32602, `unknown prompt: ${name}`);
+        return { description: name, messages: [{ role: "user", content: { type: "text", text: t } }] };
+      }
       case "tools/call": {
         const name = str(params, "name") ?? "";
         const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -176,7 +244,34 @@ export class MeshMcpServer {
   }
 
   private async callTool(name: string, args: Record<string, unknown>): Promise<ReturnType<typeof text>> {
-    const { client } = this.opts;
+    switch (name) {
+      case "mesh_join": {
+        const room = str(args, "room") ?? "";
+        const rv = validateRoom(room);
+        if (!rv.ok) return text(rv.error, true);
+        if (this.client === null) {
+          const c = await this.start([room]);
+          return text(`joined ${room} as @${c.alias} (rooms: ${c.rooms.join(", ")})`);
+        }
+        await this.client.join(room);
+        return text(`joined ${room} (rooms: ${this.client.rooms.join(", ")})`);
+      }
+      case "mesh_inbox": {
+        const raw = typeof args.waitMs === "number" ? args.waitMs : 0;
+        const waitMs = Math.max(0, Math.min(MAX_INBOX_WAIT_MS, Math.trunc(raw)));
+        if (this.inbox.length === 0 && this.client !== null && waitMs > 0) await this.waitForInbox(waitMs);
+        const drained = this.inbox.splice(0);
+        if (drained.length === 0) return text(this.client === null ? NOT_JOINED : "(no new mesh messages)");
+        return text(drained.map((m) => m.text).join("\n\n"));
+      }
+      case "mesh_status":
+        if (this.client === null) return text("not joined: you are not in any mesh room (mesh_join { room } to join)");
+        break;
+      default:
+        break;
+    }
+    const client = this.client;
+    if (client === null) return text(NOT_JOINED, true);
     switch (name) {
       case "mesh_send": {
         const message = str(args, "message") ?? "";
@@ -225,19 +320,19 @@ export class MeshMcpServer {
         }
         return text(lines.join("\n"));
       }
-      case "mesh_join": {
-        const room = str(args, "room") ?? "";
-        const rv = validateRoom(room);
-        if (!rv.ok) return text(rv.error, true);
-        await client.join(room);
-        return text(`joined ${room}`);
-      }
-      case "mesh_inbox": {
-        const raw = typeof args.waitMs === "number" ? args.waitMs : 0;
-        const waitMs = Math.max(0, Math.min(MAX_INBOX_WAIT_MS, Math.trunc(raw)));
-        if (this.inbox.length === 0 && waitMs > 0) await this.waitForInbox(waitMs);
-        const drained = this.inbox.splice(0);
-        return text(drained.length === 0 ? "(no new mesh messages)" : drained.map((m) => m.text).join("\n\n"));
+      case "mesh_leave": {
+        const room = str(args, "room");
+        if (room !== undefined) {
+          const rv = validateRoom(room);
+          if (!rv.ok) return text(rv.error, true);
+        }
+        const targets = room !== undefined ? [room] : [...client.rooms];
+        for (const r of targets) await client.leave(r);
+        if (client.rooms.length === 0) {
+          await this.stop();
+          return text(`left ${targets.join(", ")}; no rooms left — disconnected`);
+        }
+        return text(`left ${targets.join(", ")} (rooms: ${client.rooms.join(", ")})`);
       }
       default:
         return text(`unknown tool: ${name}`, true);
@@ -266,23 +361,41 @@ export function pushEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MESH_MCP_CHANNEL !== "0" && env.MESH_MCP_CHANNEL !== "false";
 }
 
+/** Autojoin at startup only when explicitly requested (MESH_ROOMS or MESH_AUTOJOIN). */
+export function autojoinRequested(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.MESH_ROOMS !== undefined && env.MESH_ROOMS.trim() !== "") || env.MESH_AUTOJOIN === "1" || env.MESH_AUTOJOIN === "true";
+}
+
 export async function main(): Promise<void> {
-  const cfg = loadConfig(stateDir());
-  const client = new MeshClient({ alias: resolveAlias(cfg), rooms: cfg.rooms, config: cfg });
-  const server = new MeshMcpServer({ client, push: pushEnabled() });
+  // Alias is fixed for the process so leave → join keeps the same identity.
+  let alias: string;
+  try {
+    alias = resolveAlias(loadConfig(stateDir()));
+  } catch {
+    alias = resolveAlias({}); // bad config surfaces at join time, not at startup
+  }
+  const server = new MeshMcpServer({
+    push: pushEnabled(),
+    createClient: (rooms) => {
+      const cfg = loadConfig(stateDir()); // read at join time: config/env errors surface in the tool result
+      return new MeshClient({ alias, rooms, config: cfg });
+    },
+  });
   const transport = new StdioTransport(
     process.stdin,
     process.stdout,
     (method, params) => server.handle(method, params),
     () => {},
-    () => void client.close().finally(() => process.exit(0)),
+    () => void server.stop().finally(() => process.exit(0)),
   );
   server.attach(transport);
   transport.start();
-  // Auto-join at startup. The client keeps retrying with backoff when the
-  // broker (local or tailnet) is not reachable yet; MCP stdout stays clean.
-  client.connect().then(
-    (w) => process.stderr.write(`mesh: joined as @${w.alias} (rooms: ${w.rooms.join(", ")})\n`),
-    (e: unknown) => process.stderr.write(`mesh: broker not reachable yet, retrying: ${e instanceof Error ? e.message : String(e)}\n`),
-  );
+  if (autojoinRequested()) {
+    try {
+      const client = await server.start(loadConfig(stateDir()).rooms, true);
+      process.stderr.write(`mesh: autojoin as @${client.alias} (rooms: ${client.rooms.join(", ")})\n`);
+    } catch (e) {
+      process.stderr.write(`mesh: autojoin failed: ${e instanceof Error ? e.message : String(e)}\n`);
+    }
+  }
 }

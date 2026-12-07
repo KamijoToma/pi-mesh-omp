@@ -7,7 +7,8 @@
 # config for the `mesh` server (Claude Code does not forward arbitrary parent
 # env to MCP servers), so the same variables that configure omp configure
 # Claude: MESH_ALIAS, MESH_ROOMS, MESH_ID, MESH_TAILSCALE_*, MESH_BROKER_URL/TOKEN…
-# Without them it joins the local broker, room `default`, as claude-<rand>.
+# Claude starts OFFLINE; join with /mcp__mesh__join <room>. Set MESH_ROOMS=a,b
+# (or MESH_AUTOJOIN=1) to join at startup. Default broker: local, alias claude-<rand>.
 #
 # --dangerously-load-development-channels is required while claude/channel is
 # an experimental Claude Code feature; Claude Code asks for confirmation once

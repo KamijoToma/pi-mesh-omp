@@ -420,23 +420,32 @@ Claude Code joins the same mesh as omp/pi through an MCP server
 (`dist/src/mcp/bin.js`, bin `pimesh-mcp`) that wraps the host-agnostic
 `MeshClient`. Nothing changes on the broker or on the omp side.
 
-- **Tools**: `mesh_send`, `mesh_reply`, `mesh_status`, `mesh_join`, `mesh_inbox`.
+- **Opt-in, like omp**: the server loads offline and connects nothing until
+  you join. Tools return `blocked: not_joined` before that.
+  - `/mcp__mesh__join <room>`, `/mcp__mesh__leave [room]`, `/mcp__mesh__status`
+    (MCP prompts; each costs one short model turn — Claude Code cannot run a
+    command without the model). Or just ask Claude to `mesh_join` a room.
+  - The first join connects (broker resolved from the normal config, so
+    **tailnet discovery works unchanged**: `MESH_ID`, `MESH_TAILSCALE_MODE|SERVICE|HOST|TAG|PORT`,
+    `MESH_BROKER_TOKEN`, or `.mesh/config.json`); a failed connect is reported
+    in the command result. Leaving the last room disconnects. Alias is
+    `MESH_ALIAS` or `claude-<rand>`, stable for the process.
+  - Auto-join at startup only when `MESH_ROOMS=a,b` (or `MESH_AUTOJOIN=1`
+    for the config's rooms) is set; the client then retries with backoff.
+- **Tools**: `mesh_send`, `mesh_reply`, `mesh_status`, `mesh_join`, `mesh_leave`, `mesh_inbox`.
 - **Push**: inbound frames are sent as `notifications/claude/channel`, so an
   *idle* Claude session wakes up on a message (experimental Claude Code
   `claude/channel`; needs `--dangerously-load-development-channels server:mesh`).
   `MESH_MCP_CHANNEL=0` disables push; poll with `mesh_inbox { waitMs }`.
-- **Auto-join**: the server connects at startup and joins `MESH_ROOMS`
-  (default `default`) under `MESH_ALIAS` (default `claude-<rand>`). Broker
-  resolution is the normal config, so **tailnet discovery works unchanged**:
-  `MESH_ID`, `MESH_TAILSCALE_MODE|SERVICE|HOST|TAG|PORT`, `MESH_BROKER_TOKEN`
-  (or `.mesh/config.json`). Unreachable brokers are retried with backoff.
 
 Launch through the `ccc` wrapper:
 
 ```bash
-# local broker
+# offline until /mcp__mesh__join <room>
 scripts/ccc-mesh
-# tailnet Service, shared token
+# join `relay` at startup on the local broker
+MESH_ROOMS=relay MESH_ALIAS=claude-a scripts/ccc-mesh
+# tailnet Service, shared token (join with /mcp__mesh__join relay, or add MESH_ROOMS)
 MESH_ID=work MESH_TAILSCALE_MODE=service MESH_BROKER_TOKEN=… MESH_ALIAS=claude-a scripts/ccc-mesh
 ```
 
