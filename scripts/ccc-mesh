@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# scripts/ccc-mesh — start Claude Code (through the `ccc` wrapper) as a mesh peer.
+#
+#   MESH_ID=work MESH_TAILSCALE_MODE=service MESH_BROKER_TOKEN=… scripts/ccc-mesh [claude args…]
+#
+# Every MESH_* variable in the environment is written into a generated MCP
+# config for the `mesh` server (Claude Code does not forward arbitrary parent
+# env to MCP servers), so the same variables that configure omp configure
+# Claude: MESH_ALIAS, MESH_ROOMS, MESH_ID, MESH_TAILSCALE_*, MESH_BROKER_URL/TOKEN…
+# Without them it joins the local broker, room `default`, as claude-<rand>.
+#
+# --dangerously-load-development-channels is required while claude/channel is
+# an experimental Claude Code feature; Claude Code asks for confirmation once
+# per start. Set MESH_MCP_CHANNEL=0 to skip push and poll with mesh_inbox.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+bin="$here/../dist/src/mcp/bin.js"
+[ -f "$bin" ] || { echo "ccc-mesh: $bin missing — run npm run build" >&2; exit 1; }
+cfg="$(mktemp "${TMPDIR:-/tmp}/ccc-mesh-XXXXXX.json")"
+trap 'rm -f "$cfg"' EXIT
+MESH_MCP_BIN="$bin" node -e '
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("MESH_") && k !== "MESH_MCP_BIN"));
+  if (!env.MESH_STATE_DIR) env.MESH_STATE_DIR = process.env.HOME + "/.mesh-claude";
+  process.stdout.write(JSON.stringify({ mcpServers: { mesh: { command: process.execPath, args: [process.env.MESH_MCP_BIN], env } } }));
+' > "$cfg"
+mkdir -p "${MESH_STATE_DIR:-$HOME/.mesh-claude}"
+# not exec: the trap must remove the config afterwards
+"${CCC_BIN:-ccc}" --mcp-config "$cfg" --dangerously-load-development-channels server:mesh \
+  --allowedTools 'mcp__mesh__*' "$@"

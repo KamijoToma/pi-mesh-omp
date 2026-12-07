@@ -48,13 +48,15 @@
     ]
   },
   "bin": {
-    "pimesh": "dist/src/cli/mesh.js"
+    "pimesh": "dist/src/cli/mesh.js",
+    "pimesh-mcp": "dist/src/mcp/bin.js"
   },
   "files": [
     "src",
     "dist",
     "!dist/test",
     "skills",
+    "scripts/ccc-mesh",
     "index.ts",
     "README.md",
     "LICENSE"
